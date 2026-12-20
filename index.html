@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tic Tac Toe</title>
+<style>
+  :root { --bg:#f6f5f1; --card:#fff; --ink:#222; --mute:#777; --x:#d9480f; --o:#1c7ed6; --line:#e3e0d8; --accent:#2b8a3e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --card:#212328; --ink:#eee; --mute:#9a9da5; --line:#34363c; --x:#ff8a5c; --o:#74b9ff; --accent:#51cf66; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.4 system-ui,sans-serif; display:flex; justify-content:center; padding:24px 16px; }
+  main { width:100%; max-width:380px; }
+  h1 { font-size:22px; margin:0 0 16px; text-align:center; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+  button { font:inherit; cursor:pointer; border:1px solid var(--line); background:var(--card); color:var(--ink); border-radius:10px; padding:10px 14px; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; }
+  input { font:inherit; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--ink); text-transform:uppercase; width:100%; letter-spacing:.2em; text-align:center; }
+  .row { display:flex; gap:8px; }
+  .hidden { display:none; }
+  #status { text-align:center; font-weight:600; min-height:1.4em; margin-bottom:12px; }
+  #board { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+  .cell { aspect-ratio:1; font-size:44px; font-weight:700; padding:0; }
+  .cell.X { color:var(--x); } .cell.O { color:var(--o); }
+  .cell.win { background:rgba(81,207,102,.25); }
+  .cell:disabled { cursor:default; }
+  .meta { display:flex; justify-content:space-between; align-items:center; color:var(--mute); font-size:14px; margin-bottom:10px; }
+  .code { font-family:ui-monospace,monospace; font-size:18px; letter-spacing:.2em; color:var(--ink); }
+  details { color:var(--mute); font-size:14px; } summary { cursor:pointer; }
+  ol { margin:8px 0 0; padding-left:22px; max-height:180px; overflow:auto; }
+  .err { color:#e03131; text-align:center; min-height:1.2em; font-size:14px; margin-top:8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Tic Tac Toe</h1>
+
+  <!-- Lobby -->
+  <section id="lobby" class="card">
+    <button id="newBtn" class="primary" style="width:100%">New game</button>
+    <p style="text-align:center;color:var(--mute);margin:12px 0">or join with a code</p>
+    <div class="row">
+      <input id="codeInput" maxlength="4" placeholder="ABCD" autocomplete="off">
+      <button id="joinBtn">Join</button>
+    </div>
+    <div id="err" class="err"></div>
+  </section>
+
+  <!-- Game -->
+  <section id="game" class="hidden">
+    <div class="meta">
+      <span>Room <span id="roomCode" class="code"></span></span>
+      <button id="shareBtn">Copy link</button>
+    </div>
+    <div class="card">
+      <div id="status"></div>
+      <div id="board"></div>
+      <div class="row" style="margin-top:12px">
+        <button id="rematchBtn" class="primary hidden" style="flex:1">Play again</button>
+        <button id="leaveBtn" style="flex:1">Leave</button>
+      </div>
+    </div>
+    <div class="card">
+      <div id="record" class="meta" style="margin-bottom:6px"></div>
+      <details>
+        <summary>Move history</summary>
+        <ol id="log"></ol>
+      </details>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+import { createHub } from "./hub.js";
+import { firebaseConfig } from "./config.js";
+
+// ---------- Game rules (the only part that's specific to tic-tac-toe) ----------
+const MARKS = ["X", "O"];                       // seat 0 = X, seat 1 = O
+const LINES = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+const freshState = (turn = "X") => ({ board: Array(9).fill(""), turn, winner: "", line: [] });
+
+function checkWinner(board) {
+  for (const l of LINES) {
+    const [a,b,c] = l;
+    if (board[a] && board[a] === board[b] && board[a] === board[c]) return { winner: board[a], line: l };
+  }
+  return board.every(Boolean) ? { winner: "draw", line: [] } : { winner: "", line: [] };
+}
+
+function applyMove(cell) {
+  return (state, seat, room) => {
+    if (seat < 0 || state.winner || !room.players?.p1) return null;   // spectator / over / no opponent yet
+    if (state.turn !== MARKS[seat] || state.board[cell]) return null; // not your turn / occupied
+    const board = [...state.board];
+    board[cell] = MARKS[seat];
+    const { winner, line } = checkWinner(board);
+    const log = [{ type: "move", cell }];
+    if (winner) log.push({ type: "result", winner });
+    return { state: { board, turn: MARKS[1 - seat], winner, line }, log };
+  };
+}
+
+function applyRematch(state, seat, room) {
+  if (seat < 0 || !state.winner) return null;
+  const games = room.history.filter((h) => h.type === "newgame").length + 1;
+  return { state: freshState(games % 2 ? "O" : "X"), log: { type: "newgame" } }; // alternate who starts
+}
+
+// ---------- UI + wiring ----------
+const hub = createHub(firebaseConfig, "tictactoe");
+const $ = (id) => document.getElementById(id);
+let code = null, seat = -1, unwatch = null;
+
+function showErr(msg) { $("err").textContent = msg || ""; }
+
+async function enter(c) {
+  try {
+    const joined = await hub.join(c);
+    code = joined.code;
+    history.replaceState(null, "", "#" + code);
+    localStorage.setItem("ttt-last-room", code);
+    $("lobby").classList.add("hidden");
+    $("game").classList.remove("hidden");
+    $("roomCode").textContent = code;
+    unwatch?.();
+    unwatch = hub.watch(code, render);
+  } catch (e) { showErr(e.message); }
+}
+
+$("newBtn").onclick = async () => {
+  try { showErr(""); await enter(await hub.create(freshState())); }
+  catch (e) { showErr("Couldn't create room. Check config.js / database rules."); console.error(e); }
+};
+$("joinBtn").onclick = () => enter($("codeInput").value);
+$("codeInput").onkeydown = (e) => { if (e.key === "Enter") enter($("codeInput").value); };
+$("shareBtn").onclick = async () => {
+  await navigator.clipboard?.writeText(location.href);
+  $("shareBtn").textContent = "Copied!";
+  setTimeout(() => ($("shareBtn").textContent = "Copy link"), 1200);
+};
+$("rematchBtn").onclick = () => hub.update(code, applyRematch);
+$("leaveBtn").onclick = () => {
+  unwatch?.(); code = null; history.replaceState(null, "", location.pathname);
+  localStorage.removeItem("ttt-last-room");
+  $("game").classList.add("hidden"); $("lobby").classList.remove("hidden");
+};
+
+function render(room, mySeat) {
+  if (!room) { $("status").textContent = "Room not found."; return; }
+  seat = mySeat;
+  const s = room.state;
+  const board = s.board || [];
+  const hasOpponent = !!room.players?.p1;
+  const win = new Set(s.line || []);
+
+  $("board").innerHTML = "";
+  for (let i = 0; i < 9; i++) {
+    const b = document.createElement("button");
+    b.className = "cell " + (board[i] || "") + (win.has(i) ? " win" : "");
+    b.textContent = board[i] || "";
+    b.disabled = !!board[i] || !!s.winner || seat < 0 || !hasOpponent || s.turn !== MARKS[seat];
+    b.onclick = () => hub.update(code, applyMove(i));
+    $("board").appendChild(b);
+  }
+
+  let msg;
+  if (seat < 0) msg = "Spectating";
+  else if (!hasOpponent) msg = "Waiting for opponent… share the code " + code;
+  else if (s.winner === "draw") msg = "It's a draw";
+  else if (s.winner) msg = s.winner === MARKS[seat] ? "🎉 You win!" : "You lost";
+  else msg = s.turn === MARKS[seat] ? `Your turn (${MARKS[seat]})` : `Opponent's turn (you are ${MARKS[seat]})`;
+  $("status").textContent = msg;
+  $("rematchBtn").classList.toggle("hidden", !(s.winner && seat >= 0));
+
+  // history: record + move list
+  const results = room.history.filter((h) => h.type === "result");
+  const count = (w) => results.filter((r) => r.winner === w).length;
+  $("record").innerHTML = `<span>X wins: ${count("X")}</span><span>O wins: ${count("O")}</span><span>Draws: ${count("draw")}</span>`;
+  $("log").innerHTML = "";
+  for (const h of room.history) {
+    const li = document.createElement("li");
+    if (h.type === "move") li.textContent = `${MARKS[h.seat]} → cell ${h.cell + 1}`;
+    else if (h.type === "result") li.textContent = h.winner === "draw" ? "Draw" : `${h.winner} wins`;
+    else li.textContent = "— new game —";
+    $("log").appendChild(li);
+  }
+}
+
+// Auto-join from #CODE link, or resume the last room after a refresh
+const initial = location.hash.slice(1) || localStorage.getItem("ttt-last-room");
+if (initial) enter(initial);
+</script>
+</body>
+</html>
