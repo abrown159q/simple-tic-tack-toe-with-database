@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kori Door</title>
+<style>
+  :root { --bg:#f6f5f1; --card:#fff; --ink:#222; --mute:#777; --line:#e3e0d8; --accent:#2b8a3e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --card:#212328; --ink:#eee; --mute:#9a9da5; --line:#34363c; --accent:#51cf66; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.4 system-ui,sans-serif; display:flex; justify-content:center; padding:24px 16px; }
+  main { width:100%; max-width:460px; }
+  h1 { font-size:22px; margin:0 0 16px; text-align:center; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin-bottom:14px; }
+  button { font:inherit; cursor:pointer; border:1px solid var(--line); background:var(--card); color:var(--ink); border-radius:10px; padding:10px 14px; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; }
+  button.active { background:var(--ink); color:var(--card); }
+  input { font:inherit; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--ink); text-transform:uppercase; width:100%; letter-spacing:.2em; text-align:center; }
+  .row { display:flex; gap:8px; margin-top:10px; }
+  .row > button { flex:1; }
+  .hidden { display:none !important; }
+  #status { text-align:center; font-weight:600; min-height:1.4em; margin:8px 0; }
+  #board { width:100%; height:auto; display:block; touch-action:manipulation; user-select:none; -webkit-user-select:none; }
+  .players { display:flex; justify-content:space-between; gap:8px; font-size:14px; }
+  .pl { display:flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; border:2px solid transparent; }
+  .pl.on { border-color:var(--ink); }
+  .pl i { width:12px; height:12px; border-radius:50%; display:inline-block; }
+  .meta { display:flex; justify-content:space-between; align-items:center; color:var(--mute); font-size:14px; margin-bottom:10px; }
+  .code { font-family:ui-monospace,monospace; font-size:18px; letter-spacing:.2em; color:var(--ink); }
+  details { color:var(--mute); font-size:14px; margin-top:8px; } summary { cursor:pointer; }
+  ol { margin:8px 0 0; padding-left:22px; max-height:180px; overflow:auto; }
+  .err { color:#e03131; text-align:center; min-height:1.2em; font-size:14px; margin-top:6px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Kori Door</h1>
+
+  <section id="lobby" class="card">
+    <button id="newBtn" class="primary" style="width:100%">New game</button>
+    <p style="text-align:center;color:var(--mute);margin:12px 0">or join with a code</p>
+    <div style="display:flex;gap:8px">
+      <input id="codeInput" maxlength="4" placeholder="ABCD" autocomplete="off">
+      <button id="joinBtn">Join</button>
+    </div>
+    <div id="err" class="err"></div>
+  </section>
+
+  <section id="game" class="hidden">
+    <div class="meta">
+      <span>Room <span id="roomCode" class="code"></span></span>
+      <button id="shareBtn">Copy link</button>
+    </div>
+    <div class="card">
+      <div id="players" class="players"></div>
+      <div id="status"></div>
+      <svg id="board" viewBox="-6 -6 452 452"></svg>
+      <div id="note" class="err"></div>
+      <div id="tabs" class="row">
+        <button id="modeMove">Move pawn</button>
+        <button id="modeWall">Place wall</button>
+      </div>
+      <div id="wallCtl" class="row hidden">
+        <button id="rotateBtn">Rotate</button>
+        <button id="placeBtn" class="primary">Confirm wall</button>
+      </div>
+      <div class="row">
+        <button id="rematchBtn" class="primary hidden">Play again</button>
+        <button id="leaveBtn">Leave</button>
+      </div>
+    </div>
+    <div class="card">
+      <div id="record" class="meta" style="margin-bottom:0"></div>
+      <details><summary>Move history</summary><ol id="log"></ol></details>
+      <details>
+        <summary>How to play</summary>
+        <p>Race your pawn to the far edge of the board (your goal row is tinted). Each turn, either move one step or place a wall (10 each). Walls are two squares long and can't overlap or cross each other, and you can never completely cut off a pawn from its goal. If pawns meet face to face you can jump over; if a wall is behind the opponent you can step diagonally instead.</p>
+        <p>To place a wall: tap "Place wall", tap an intersection dot (tap it again to rotate), then confirm.</p>
+      </details>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+import { createHub } from "./hub.js";
+import { firebaseConfig } from "./config.js";
+
+// ---- RULES START ----
+// Coordinates: pawns are [row, col], rows 0 (top) to 8. Seat 0 starts at the bottom and
+// races to row 0; seat 1 starts at the top and races to row 8.
+// A wall is "o,r,c,owner". Horizontal "h,r,c" sits below row r and spans cols c and c+1.
+// Vertical "v,r,c" sits right of col c and spans rows r and r+1. (r, c in 0..7)
+const GOAL = [0, 8];
+const DIRS = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+const inb = (r, c) => r >= 0 && r < 9 && c >= 0 && c < 9;
+const freshState = (turn = 0) => ({ pawns: [[8, 4], [0, 4]], walls: [], left: [10, 10], turn, winner: -1 });
+const wallSet = (walls) => new Set((walls || []).map((w) => w.split(",").slice(0, 3).join(",")));
+
+function edgeBlocked(W, r, c, nr, nc) {
+  if (nr !== r) { const top = Math.min(r, nr); return W.has(`h,${top},${c}`) || W.has(`h,${top},${c - 1}`); }
+  const left = Math.min(c, nc);
+  return W.has(`v,${r},${left}`) || W.has(`v,${r - 1},${left}`);
+}
+
+function pawnMoves(W, p, o) {
+  const res = [];
+  for (const [dr, dc] of DIRS) {
+    const nr = p[0] + dr, nc = p[1] + dc;
+    if (!inb(nr, nc) || edgeBlocked(W, p[0], p[1], nr, nc)) continue;
+    if (nr === o[0] && nc === o[1]) {
+      const jr = nr + dr, jc = nc + dc;
+      if (inb(jr, jc) && !edgeBlocked(W, nr, nc, jr, jc)) res.push([jr, jc]);
+      else {
+        for (const [sr, sc] of dr ? [[0, 1], [0, -1]] : [[1, 0], [-1, 0]]) {
+          const tr = nr + sr, tc = nc + sc;
+          if (inb(tr, tc) && !edgeBlocked(W, nr, nc, tr, tc)) res.push([tr, tc]);
+        }
+      }
+    } else res.push([nr, nc]);
+  }
+  return res;
+}
+
+function hasPath(W, start, goal) {
+  const seen = new Set([start[0] * 9 + start[1]]);
+  const q = [[start[0], start[1]]];
+  while (q.length) {
+    const [r, c] = q.shift();
+    if (r === goal) return true;
+    for (const [dr, dc] of DIRS) {
+      const nr = r + dr, nc = c + dc;
+      if (!inb(nr, nc) || seen.has(nr * 9 + nc) || edgeBlocked(W, r, c, nr, nc)) continue;
+      seen.add(nr * 9 + nc);
+      q.push([nr, nc]);
+    }
+  }
+  return false;
+}
+
+function wallLegal(W, pawns, o, r, c) {
+  if (o !== "h" && o !== "v") return false;
+  if (!(r >= 0 && r <= 7 && c >= 0 && c <= 7)) return false;
+  if (W.has(`${o},${r},${c}`)) return false;
+  if (o === "h" && (W.has(`h,${r},${c - 1}`) || W.has(`h,${r},${c + 1}`) || W.has(`v,${r},${c}`))) return false;
+  if (o === "v" && (W.has(`v,${r - 1},${c}`) || W.has(`v,${r + 1},${c}`) || W.has(`h,${r},${c}`))) return false;
+  const W2 = new Set(W); W2.add(`${o},${r},${c}`);
+  return hasPath(W2, pawns[0], GOAL[0]) && hasPath(W2, pawns[1], GOAL[1]);
+}
+
+// a = {type:"move", r, c} or {type:"wall", o, r, c}
+function act(a) {
+  return (state, seat, room) => {
+    if (seat < 0 || state.winner >= 0 || !room.players?.p1 || state.turn !== seat) return null;
+    const s = JSON.parse(JSON.stringify(state));
+    s.walls = s.walls || [];
+    const W = wallSet(s.walls);
+    const log = [];
+    if (a.type === "move") {
+      if (!pawnMoves(W, s.pawns[seat], s.pawns[1 - seat]).some((m) => m[0] === a.r && m[1] === a.c)) return null;
+      s.pawns[seat] = [a.r, a.c];
+      log.push({ type: "move", r: a.r, c: a.c });
+      if (a.r === GOAL[seat]) { s.winner = seat; log.push({ type: "result", winner: seat }); }
+    } else if (a.type === "wall") {
+      if (s.left[seat] < 1 || !wallLegal(W, s.pawns, a.o, a.r, a.c)) return null;
+      s.walls.push(`${a.o},${a.r},${a.c},${seat}`);
+      s.left[seat] -= 1;
+      log.push({ type: "wall", o: a.o, r: a.r, c: a.c });
+    } else return null;
+    if (s.winner < 0) s.turn = 1 - seat;
+    return { state: s, log };
+  };
+}
+
+function applyRematch(state, seat, room) {
+  if (seat < 0 || state.winner < 0) return null;
+  const games = room.history.filter((h) => h.type === "newgame").length + 1;
+  return { state: freshState(games % 2), log: { type: "newgame" } }; // alternate who starts
+}
+// ---- RULES END ----
+
+// ---------- UI + wiring ----------
+const hub = createHub(firebaseConfig, "KoriDoor");
+const $ = (id) => document.getElementById(id);
+const NAMES = ["Orange", "Blue"];
+const COLORS = ["#e8590c", "#1c7ed6"];
+const sq = (r, c) => "abcdefghi"[c] + (9 - r);
+let code = null, unwatch = null, cur = null, mode = "move", pending = null, noteT;
+
+const showErr = (m) => ($("err").textContent = m || "");
+function flash(m) { $("note").textContent = m; clearTimeout(noteT); noteT = setTimeout(() => ($("note").textContent = ""), 3500); }
+
+async function enter(c) {
+  try {
+    const joined = await hub.join(c);
+    code = joined.code;
+    history.replaceState(null, "", "#" + code);
+    localStorage.setItem("quor-last-room", code);
+    $("lobby").classList.add("hidden");
+    $("game").classList.remove("hidden");
+    $("roomCode").textContent = code;
+    unwatch?.();
+    unwatch = hub.watch(code, render);
+  } catch (e) { showErr(e.message); }
+}
+
+$("newBtn").onclick = async () => {
+  try { showErr(""); await enter(await hub.create(freshState())); }
+  catch (e) { showErr("Couldn't create room. Check config.js / database rules."); console.error(e); }
+};
+$("joinBtn").onclick = () => enter($("codeInput").value);
+$("codeInput").onkeydown = (e) => { if (e.key === "Enter") enter($("codeInput").value); };
+$("shareBtn").onclick = async () => {
+  await navigator.clipboard?.writeText(location.href);
+  $("shareBtn").textContent = "Copied!";
+  setTimeout(() => ($("shareBtn").textContent = "Copy link"), 1200);
+};
+$("rematchBtn").onclick = () => hub.update(code, applyRematch);
+$("leaveBtn").onclick = () => {
+  unwatch?.(); code = null; cur = null; pending = null; mode = "move";
+  history.replaceState(null, "", location.pathname);
+  localStorage.removeItem("quor-last-room");
+  $("game").classList.add("hidden"); $("lobby").classList.remove("hidden");
+};
+$("modeMove").onclick = () => { mode = "move"; pending = null; draw(); };
+$("modeWall").onclick = () => { mode = "wall"; draw(); };
+$("rotateBtn").onclick = () => { if (pending) { pending.o = pending.o === "h" ? "v" : "h"; draw(); } };
+$("placeBtn").onclick = async () => {
+  if (!pending || !cur?.room) return;
+  const s = cur.room.state;
+  if (!wallLegal(wallSet(s.walls), s.pawns, pending.o, pending.r, pending.c))
+    return flash("Can't go there: it overlaps another wall or fully blocks a pawn's path.");
+  const p = pending; pending = null; mode = "move";
+  await hub.update(code, act({ type: "wall", ...p }));
+};
+
+$("board").onclick = (e) => {
+  const k = e.target.closest?.("[data-k]")?.dataset.k;
+  if (!k || !cur?.room) return;
+  const [kind, r, c] = k.split(":"); const R = +r, C = +c;
+  if (kind === "cell" && mode === "move") hub.update(code, act({ type: "move", r: R, c: C }));
+  else if (kind === "int" && mode === "wall") {
+    if (pending && pending.r === R && pending.c === C) pending.o = pending.o === "h" ? "v" : "h";
+    else pending = { o: pending?.o || "h", r: R, c: C };
+    draw();
+  }
+};
+
+function render(room, seat) {
+  cur = { room, seat };
+  if (room && !(seat >= 0 && room.state.turn === seat)) { pending = null; mode = "move"; }
+  draw();
+}
+
+function draw() {
+  const { room, seat } = cur;
+  if (!room) { $("status").textContent = "Room not found."; return; }
+  const s = room.state, walls = s.walls || [], hasOpp = !!room.players?.p1;
+  const flip = seat === 1;               // each player sees their own pawn at the bottom
+  const over = s.winner >= 0;
+  const myTurn = seat >= 0 && hasOpp && !over && s.turn === seat;
+  const V = (r, c) => (flip ? [8 - r, 8 - c] : [r, c]);
+  const VW = (r, c) => (flip ? [7 - r, 7 - c] : [r, c]);
+  const W = wallSet(walls);
+  const moves = myTurn && mode === "move" ? pawnMoves(W, s.pawns[seat], s.pawns[1 - seat]) : [];
+  const isDest = (r, c) => moves.some((m) => m[0] === r && m[1] === c);
+  const wallRect = (o, r, c, fill, op = 1) => {
+    const [vr, vc] = VW(r, c);
+    return o === "h"
+      ? `<rect x="${vc * 50}" y="${vr * 50 + 40}" width="90" height="10" rx="3" fill="${fill}" fill-opacity="${op}" pointer-events="none"/>`
+      : `<rect x="${vc * 50 + 40}" y="${vr * 50}" width="10" height="90" rx="3" fill="${fill}" fill-opacity="${op}" pointer-events="none"/>`;
+  };
+
+  let g = `<rect x="-6" y="-6" width="452" height="452" rx="12" fill="#8a6b47"/>`;
+  for (let r = 0; r < 9; r++) for (let c = 0; c < 9; c++) {
+    const [vr, vc] = V(r, c);
+    const x = vc * 50, y = vr * 50, dest = isDest(r, c);
+    g += `<rect data-k="cell:${r}:${c}" x="${x}" y="${y}" width="40" height="40" rx="5" fill="#eadfc8" ${dest ? 'stroke="#2b8a3e" stroke-width="3"' : ""}/>`;
+    const gs = r === GOAL[0] ? 0 : r === GOAL[1] ? 1 : -1;
+    if (gs >= 0) g += `<rect x="${x}" y="${y}" width="40" height="40" rx="5" fill="${COLORS[gs]}" fill-opacity=".2" pointer-events="none"/>`;
+    if (dest) g += `<circle cx="${x + 20}" cy="${y + 20}" r="7" fill="#2b8a3e" fill-opacity=".75" pointer-events="none"/>`;
+  }
+  for (const w of walls) {
+    const [o, r, c, owner] = w.split(",");
+    g += wallRect(o, +r, +c, "#3b2a1a");
+    // small owner-colored stripe so you can see who placed what
+    void owner;
+  }
+  if (pending && mode === "wall") {
+    const ok = s.left[seat] > 0 && wallLegal(W, s.pawns, pending.o, pending.r, pending.c);
+    g += wallRect(pending.o, pending.r, pending.c, ok ? "#2b8a3e" : "#e03131", 0.8);
+  }
+  for (let i = 0; i < 2; i++) {
+    const [vr, vc] = V(s.pawns[i][0], s.pawns[i][1]);
+    g += `<circle cx="${vc * 50 + 20}" cy="${vr * 50 + 20}" r="15" fill="${COLORS[i]}" stroke="#fff" stroke-width="3" pointer-events="none"/>`;
+  }
+  if (myTurn && mode === "wall") {
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+      const [vr, vc] = VW(r, c);
+      g += `<circle data-k="int:${r}:${c}" cx="${vc * 50 + 45}" cy="${vr * 50 + 45}" r="16" fill="transparent"/>`;
+      g += `<circle cx="${vc * 50 + 45}" cy="${vr * 50 + 45}" r="3" fill="#000" fill-opacity=".35" pointer-events="none"/>`;
+    }
+  }
+  $("board").innerHTML = g;
+
+  // players bar + status
+  $("players").innerHTML = [0, 1].map((i) =>
+    `<span class="pl ${s.turn === i && !over ? "on" : ""}"><i style="background:${COLORS[i]}"></i>${NAMES[i]}${i === seat ? " (you)" : ""} · ${s.left[i]} walls</span>`).join("");
+  let msg;
+  if (!hasOpp) msg = "Waiting for opponent… share the code " + code;
+  else if (over) msg = seat < 0 ? `${NAMES[s.winner]} wins` : s.winner === seat ? "🎉 You win!" : "You lost";
+  else if (seat < 0) msg = `Spectating: ${NAMES[s.turn]}'s turn`;
+  else if (myTurn) msg = mode === "move" ? "Your turn: move your pawn or place a wall" : "Tap an intersection to position your wall";
+  else msg = "Opponent's turn";
+  $("status").textContent = msg;
+
+  // controls
+  $("tabs").classList.toggle("hidden", !myTurn);
+  $("modeMove").classList.toggle("active", mode === "move");
+  $("modeWall").classList.toggle("active", mode === "wall");
+  $("modeWall").textContent = seat >= 0 ? `Place wall (${s.left[seat]})` : "Place wall";
+  $("modeWall").disabled = !(seat >= 0 && s.left[seat] > 0);
+  $("wallCtl").classList.toggle("hidden", !(myTurn && mode === "wall"));
+  $("placeBtn").disabled = !pending;
+  $("rotateBtn").disabled = !pending;
+  $("rematchBtn").classList.toggle("hidden", !(over && seat >= 0));
+
+  // history
+  const results = room.history.filter((h) => h.type === "result");
+  const wins = (i) => results.filter((r) => r.winner === i).length;
+  $("record").innerHTML = `<span>Orange wins: ${wins(0)}</span><span>Blue wins: ${wins(1)}</span>`;
+  $("log").innerHTML = "";
+  for (const h of [...room.history].reverse()) {
+    const li = document.createElement("li");
+    if (h.type === "move") li.textContent = `${NAMES[h.seat]} moved to ${sq(h.r, h.c)}`;
+    else if (h.type === "wall") li.textContent = `${NAMES[h.seat]} placed a ${h.o === "h" ? "horizontal" : "vertical"} wall near ${sq(h.r, h.c)}`;
+    else if (h.type === "result") li.textContent = `${NAMES[h.winner]} wins`;
+    else li.textContent = "— new game —";
+    $("log").appendChild(li);
+  }
+}
+
+const initial = location.hash.slice(1) || localStorage.getItem("quor-last-room");
+if (initial) enter(initial);
+</script>
+</body>
+</html>
